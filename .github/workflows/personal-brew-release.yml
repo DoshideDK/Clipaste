@@ -1,0 +1,167 @@
+name: Personal Brew Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v2.2.30-dk.1)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-26
+    env:
+      APP_NAME: Clipaste
+      SCHEME: Clipaste
+      PROJECT_PATH: clipaste.xcodeproj
+      TAP_REPOSITORY: DoshideDK/homebrew-tap
+      CASK_TOKEN: clipaste
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          SHORT_VERSION="$(echo "$VERSION" | sed -E 's/^([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "short_version=${SHORT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved TAG=${TAG}, VERSION=${VERSION}, SHORT_VERSION=${SHORT_VERSION}"
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build ad-hoc signed Release app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="${{ steps.meta.outputs.short_version }}" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+          APP_PATH="build/DerivedData/Build/Products/Release/${APP_NAME}.app"
+          test -d "$APP_PATH"
+          codesign --force --deep --sign - "$APP_PATH"
+
+      - name: Package DMG and SHA256
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          APP_PATH="build/DerivedData/Build/Products/Release/${APP_NAME}.app"
+          STAGING="build/dmg-staging"
+          DIST="build/release"
+          DMG_PATH="${DIST}/${APP_NAME}-${TAG}.dmg"
+          SHA_PATH="${DMG_PATH}.sha256"
+
+          rm -rf "$STAGING" "$DIST"
+          mkdir -p "$STAGING" "$DIST"
+          cp -R "$APP_PATH" "${STAGING}/${APP_NAME}.app"
+          ln -s /Applications "${STAGING}/Applications"
+
+          hdiutil create \
+            -volname "$APP_NAME" \
+            -srcfolder "$STAGING" \
+            -ov \
+            -format UDZO \
+            "$DMG_PATH"
+
+          shasum -a 256 "$DMG_PATH" | awk '{ print $1 }' > "$SHA_PATH"
+          echo "SHA256=$(cat "$SHA_PATH")"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          DMG_PATH="build/release/${APP_NAME}-${TAG}.dmg"
+          SHA_PATH="${DMG_PATH}.sha256"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" "$SHA_PATH" --clobber
+          else
+            gh release create "$TAG" "$DMG_PATH" "$SHA_PATH" \
+              --title "${APP_NAME} ${TAG}" \
+              --notes "Personal build of Clipaste (${TAG}) with ad-hoc signing."
+          fi
+
+      - name: Update Homebrew Tap (optional)
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_GITHUB_TOKEN not set; skipping automatic tap update."
+            exit 0
+          fi
+
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          SHA256="$(cat "build/release/${APP_NAME}-${TAG}.dmg.sha256")"
+          TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
+
+          rm -rf "$TAP_DIR"
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${TAP_REPOSITORY}.git" "$TAP_DIR"
+          mkdir -p "${TAP_DIR}/Casks"
+
+          cat > "${TAP_DIR}/Casks/${CASK_TOKEN}.rb" <<EOF
+          cask "${CASK_TOKEN}" do
+            version "${VERSION}"
+            sha256 "${SHA256}"
+
+            url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v#{version}/${APP_NAME}-v#{version}.dmg"
+            name "${APP_NAME}"
+            desc "Native macOS clipboard manager (personal fork build)"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+
+            depends_on macos: ">= :sonoma"
+
+            app "${APP_NAME}.app"
+
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-cr", "#{appdir}/${APP_NAME}.app"],
+                             sudo: false
+            end
+
+            zap trash: [
+              "~/Library/Application Support/Clipaste",
+              "~/Library/Caches/com.gangz1o.clipaste",
+              "~/Library/Preferences/com.gangz1o.clipaste.plist",
+            ]
+          end
+          EOF
+
+          cd "$TAP_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "Casks/${CASK_TOKEN}.rb"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update ${CASK_TOKEN} to ${TAG}"
+            git push origin HEAD
+          fi
