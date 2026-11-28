@@ -163,6 +163,9 @@ struct ClipboardVerticalItemView: View {
                 withAnimation(.easeInOut(duration: 0.1)) {
                     isHovering = hovering
                 }
+                if hovering, item.contentType == .image {
+                    ClipboardImageDragFileStager.shared.prefetch(item: item)
+                }
                 onHoverChange?(hovering)
                 viewModel.handleAutoPreviewHover(
                     for: item,

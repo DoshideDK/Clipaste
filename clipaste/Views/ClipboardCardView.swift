@@ -137,6 +137,9 @@ struct ClipboardCardView: View {
         }
         .onHover { hovering in
             isHovered = hovering
+            if hovering, item.contentType == .image {
+                ClipboardImageDragFileStager.shared.prefetch(item: item)
+            }
             viewModel.handleAutoPreviewHover(
                 for: item,
                 isHovering: hovering,

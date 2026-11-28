@@ -22,19 +22,36 @@ extension ClipboardItem {
         // 2. 图片
         // ==========================================
         } else if contentType == .image {
-            provider = NSItemProvider()
-            let typeIdentifier = imageUTType ?? UTType.png.identifier
-            provider.registerDataRepresentation(
-                forTypeIdentifier: typeIdentifier,
-                visibility: .all
-            ) { [id] completion in
-                Task {
-                    let imageData = await StorageManager.shared.loadImageData(id: id)
-                    let previewData = await StorageManager.shared.loadPreviewImageData(id: id)
-                    let data = imageData ?? previewData
-                    completion(data, nil)
+            if let stagedFile = ClipboardImageDragFileStager.shared.stagedFileSynchronously(for: self) {
+                provider = NSItemProvider(object: stagedFile.url as NSURL)
+                provider.suggestedName = stagedFile.url.deletingPathExtension().lastPathComponent
+                provider.registerDataRepresentation(
+                    forTypeIdentifier: stagedFile.utTypeIdentifier,
+                    visibility: .all
+                ) { [id, fileURL = stagedFile.url] completion in
+                    Task.detached(priority: .userInitiated) {
+                        if let fileData = try? Data(contentsOf: fileURL) {
+                            completion(fileData, nil)
+                            return
+                        }
+                        let data = await StorageManager.shared.loadImageData(id: id)
+                        completion(data, nil)
+                    }
+                    return nil
                 }
-                return nil
+            } else {
+                provider = NSItemProvider()
+                let typeIdentifier = imageUTType ?? UTType.png.identifier
+                provider.registerDataRepresentation(
+                    forTypeIdentifier: typeIdentifier,
+                    visibility: .all
+                ) { [id] completion in
+                    Task.detached(priority: .userInitiated) {
+                        let data = await StorageManager.shared.loadImageData(id: id)
+                        completion(data, nil)
+                    }
+                    return nil
+                }
             }
 
         // ==========================================
